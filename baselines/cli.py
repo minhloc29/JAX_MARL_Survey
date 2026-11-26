@@ -273,20 +273,20 @@ def _run_jax_facmac(
             sys.executable,
             str(Path(__file__).resolve().parent.parent / run["script"]),
             f"+alg={run['alg_key']}",
-            f"PROJECT={project}",
-            f"ENTITY={entity}",
-            f"WANDB_MODE={wandb_mode}",
-            f"SEED={seed + index}",
-            "NUM_SEEDS=1",
+            f"++PROJECT={project}",
+            f"++ENTITY={entity}",
+            f"++WANDB_MODE={wandb_mode}",
+            f"++SEED={seed + index}",
+            "++NUM_SEEDS=1",
         ]
         command += [
-            f"alg.NUM_STEPS={steps}",
-            f"alg.TOTAL_TIMESTEPS={total_timesteps}",
-            f"CHECKPOINT_PATH={checkpoint_path or ''}",
-            f"CHECKPOINT_INTERVAL={checkpoint_interval}",
+            f"++alg.NUM_STEPS={steps}",
+            f"++alg.TOTAL_TIMESTEPS={total_timesteps}",
+            f"++CHECKPOINT_PATH={checkpoint_path or ''}",
+            f"++CHECKPOINT_INTERVAL={checkpoint_interval}",
         ]
         if num_envs is not None:
-            command.append(f"alg.NUM_ENVS={num_envs}")
+            command.append(f"++alg.NUM_ENVS={num_envs}")
         command += _jax_suite_env_args(run["suite"], run["env"], run["alg_prefix"])
         environment = os.environ.copy()
         environment["CUDA_VISIBLE_DEVICES"] = str(gpus[index % len(gpus)])

@@ -199,19 +199,23 @@ def build_cmd(
             f"+SEED={seed}",
         ]
     else:
+        # Use Hydra's override-or-add prefix (++) so these keys work whether or
+        # not the target config declares them (e.g. NUM_SEEDS is missing from
+        # several MAPPO/IPPO/I2C/NDQ configs). A bare `key=v` override fails on
+        # struct/undeclared keys.
         cmd += [
-            f"PROJECT={project}",
-            f"ENTITY={entity}",
-            f"WANDB_MODE={wandb_mode}",
-            f"SEED={seed}",
-            "NUM_SEEDS=1",
+            f"++PROJECT={project}",
+            f"++ENTITY={entity}",
+            f"++WANDB_MODE={wandb_mode}",
+            f"++SEED={seed}",
+            "++NUM_SEEDS=1",
         ]
     if steps is not None:
-        cmd.append(f"{p}NUM_STEPS={steps}")
+        cmd.append(f"++{p}NUM_STEPS={steps}")
     if total_timesteps is not None:
-        cmd.append(f"{p}TOTAL_TIMESTEPS={total_timesteps}")
+        cmd.append(f"++{p}TOTAL_TIMESTEPS={total_timesteps}")
     if num_envs is not None:
-        cmd.append(f"{p}NUM_ENVS={num_envs}")
+        cmd.append(f"++{p}NUM_ENVS={num_envs}")
     cmd += suite_env_args(run["suite"], run["env"], p)
     return cmd
 
