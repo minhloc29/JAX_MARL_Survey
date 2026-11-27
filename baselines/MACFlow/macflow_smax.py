@@ -153,6 +153,7 @@ class Transition(NamedTuple):
     obs: jnp.ndarray           # (n_envs, n_agents, obs_dim)
     info: dict
     avail_actions: jnp.ndarray # (n_envs, n_agents, act_dim)
+    noise: jnp.ndarray         # (n_envs, n_agents, act_dim) rollout noise
 
 
 def make_train(config: dict):
@@ -268,6 +269,7 @@ def make_train(config: dict):
                     obs=last_obs,
                     info=infos,
                     avail_actions=avail_actions,
+                    noise=noise,
                 )
 
                 carry = (env_state, obs, done, rng)
@@ -326,12 +328,14 @@ def make_train(config: dict):
 
                     def _loss_fn(params):
                         # 1. PPO Policy & Value Loss
-                        noise_eval = jnp.zeros((*traj_batch.obs.shape[:-1], action_dim))
+                        # Replay the SAME rollout noise so the update-time log-prob
+                        # and the stored log-prob come from one distribution -> a
+                        # valid PPO importance ratio.
                         pi, value = model.apply(
                             params,
                             obs=traj_batch.obs,
                             avail_actions=traj_batch.avail_actions,
-                            noise=noise_eval,
+                            noise=traj_batch.noise,
                         )
                         log_prob = pi.log_prob(traj_batch.action)
 
@@ -394,19 +398,43 @@ def make_train(config: dict):
                             )
                         )
 
+                        # 4. Deterministic-policy consistency: teach the one-step flow
+                        #    to output the right action at ZERO noise (matching the
+                        #    greedy eval noise), closing the eval/train gap.
+                        onestep_logits_zero = model.apply(
+                            params,
+                            obs=traj_batch.obs,
+                            noise=jnp.zeros_like(traj_batch.noise),
+                            method=model.onestep_flow,
+                        )
+                        zero_noise_loss = jnp.mean(
+                            optax.softmax_cross_entropy_with_integer_labels(
+                                logits=onestep_logits_zero,
+                                labels=traj_batch.action,
+                            )
+                        )
+
                         total_loss = (
                             actor_loss
                             + config["VF_COEF"] * critic_loss
                             - config["ENT_COEF"] * entropy
-                            + bc_flow_loss
+                            + config["FLOW_COEF"] * bc_flow_loss
                             + config["ALPHA"] * distill_loss
+                            + config["ZERO_NOISE_COEF"] * zero_noise_loss
                         )
-                        return total_loss, (actor_loss, critic_loss, entropy, bc_flow_loss, distill_loss)
+                        return total_loss, (
+                            actor_loss,
+                            critic_loss,
+                            entropy,
+                            bc_flow_loss,
+                            distill_loss,
+                            zero_noise_loss,
+                        )
 
                     grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
-                    (loss, (a_loss, c_loss, ent, flow_l, dist_l)), grads = grad_fn(train_state.params)
+                    (loss, (a_loss, c_loss, ent, flow_l, dist_l, zero_l)), grads = grad_fn(train_state.params)
                     train_state = train_state.apply_gradients(grads=grads)
-                    return train_state, (loss, a_loss, c_loss, ent, flow_l, dist_l)
+                    return train_state, (loss, a_loss, c_loss, ent, flow_l, dist_l, zero_l)
 
                 train_state, traj_batch, advantages, targets, rng = update_state
                 rng, rng_perm, rng_minibatch = jax.random.split(rng, 3)
@@ -432,7 +460,7 @@ def make_train(config: dict):
                 minibatch_rngs = jax.random.split(rng_minibatch, config["NUM_MINIBATCHES"])
                 full_minibatch_info = (*minibatches, minibatch_rngs)
 
-                train_state, (loss, a_loss, c_loss, ent, flow_l, dist_l) = jax.lax.scan(
+                train_state, (loss, a_loss, c_loss, ent, flow_l, dist_l, zero_l) = jax.lax.scan(
                     _update_minibatch, train_state, full_minibatch_info
                 )
                 return (train_state, traj_batch, advantages, targets, rng), (
@@ -442,10 +470,11 @@ def make_train(config: dict):
                     ent,
                     flow_l,
                     dist_l,
+                    zero_l,
                 )
 
             update_state = (train_state, traj_batch, advantages, targets, rng)
-            update_state, (loss, a_loss, c_loss, ent, flow_l, dist_l) = jax.lax.scan(
+            update_state, (loss, a_loss, c_loss, ent, flow_l, dist_l, zero_l) = jax.lax.scan(
                 _update_epoch, update_state, None, length=config["UPDATE_EPOCHS"]
             )
             train_state = update_state[0]
@@ -492,6 +521,7 @@ def make_train(config: dict):
                 "entropy": ent.mean(),
                 "bc_flow_loss": flow_l.mean(),
                 "distill_loss": dist_l.mean(),
+                "zero_noise_loss": zero_l.mean(),
                 "returned_won_episode": jnp.mean(traj_batch.info["returned_won_episode"]),
                 "returned_episode_returns": jnp.mean(
                     traj_batch.info["returned_episode_returns"]
