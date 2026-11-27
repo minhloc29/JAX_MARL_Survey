@@ -1,0 +1,39 @@
+# QTRAN configuration for SMAX 3s5z
+LR: 5e-4
+ENV_NAME: "3s5z"
+MAP_NAME: "3s5z"
+TOTAL_TIMESTEPS: 5e6
+NUM_ENVS: 16
+NUM_STEPS: 128
+
+# Off-policy & Replay Buffer
+BUFFER_SIZE: 50000
+BUFFER_BATCH_SIZE: 256
+GAMMA: 0.99
+MAX_GRAD_NORM: 10.0
+TAU: 0.005
+TARGET_UPDATE_INTERVAL: 1
+EPS_START: 1.0
+EPS_FINISH: 0.05
+EPS_DECAY: 0.5
+DOUBLE_Q: True
+
+# Architecture & QTRAN Losses
+HIDDEN_DIM: 128
+MIXING_EMBED_DIM: 64
+ADD_AGENT_ID: True
+OPT_LOSS: 1.0
+NOPT_MIN_LOSS: 0.1
+
+ENV_KWARGS: {}
+WANDB_PROJECT: "jaxmarl"
+WANDB_MODE: "disabled"
+WANDB_GROUP: "qtran_smax"
+LOG_IN_LOOP: True
+
+# Periodic greedy evaluation (epsilon = 0) during training
+TEST_DURING_TRAINING: True
+TEST_INTERVAL: 0.05   # fraction of updates; eval every TEST_INTERVAL * NUM_UPDATES
+TEST_NUM_STEPS: 128
+TEST_NUM_ENVS: 128    # parallel eval environments
+TEST_NUM_SEEDS: 5     # independent test seeds; mean/std logged to WandB

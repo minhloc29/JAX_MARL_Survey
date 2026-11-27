@@ -189,6 +189,10 @@ def build_cmd(
         "baselines/BiCNet/bicnet_smax.py",
         "baselines/MACFlow/macflow_smax.py",
         "baselines/SABLE/sable_smax.py",
+        "baselines/QTRAN/qtran_smax.py",
+        "baselines/QPLEX/qplex_smax.py",
+        "baselines/MADDPG/maddpg_smax.py",
+        "baselines/HAPPO/happo_smax.py",
     }:
         # These standalone configs use WANDB_PROJECT and intentionally do not
         # declare the legacy launcher keys used by the other JAX baselines.

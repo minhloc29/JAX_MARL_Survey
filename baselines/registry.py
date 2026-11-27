@@ -49,6 +49,15 @@ ALGO_REGISTRY: dict[tuple[str, str], tuple[str, str, str]] = {
     ("macflow_smax", "smax"): ("baselines/MACFlow/macflow_smax.py", "", ""),
     ("sable", "smax"): ("baselines/SABLE/sable_smax.py", "", ""),
     ("sable_smax", "smax"): ("baselines/SABLE/sable_smax.py", "", ""),
+    ("qtran", "smax"): ("baselines/QTRAN/qtran_smax.py", "", ""),
+    ("qtran_smax", "smax"): ("baselines/QTRAN/qtran_smax.py", "", ""),
+    ("qplex", "smax"): ("baselines/QPLEX/qplex_smax.py", "", ""),
+    ("qplex_smax", "smax"): ("baselines/QPLEX/qplex_smax.py", "", ""),
+    ("maddpg", "smax"): ("baselines/MADDPG/maddpg_smax.py", "", ""),
+    ("maddpg_smax", "smax"): ("baselines/MADDPG/maddpg_smax.py", "", ""),
+    ("maddpq", "smax"): ("baselines/MADDPG/maddpg_smax.py", "", ""),
+    ("happo", "smax"): ("baselines/HAPPO/happo_smax.py", "", ""),
+    ("happo_smax", "smax"): ("baselines/HAPPO/happo_smax.py", "", ""),
 }
 
 # FACMAC uses its native Sacred/PyTorch runner.  The tuple contains the

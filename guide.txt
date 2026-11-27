@@ -177,3 +177,67 @@ python -m baselines.cli \
   --gpus 0 \
   --project jaxmarl \
   --wandb-mode online
+
+
+# ====================================================
+# 9. QTRAN on SMAX 3s5z
+# ====================================================
+XLA_PYTHON_CLIENT_PREALLOCATE=true \
+python -m baselines.cli \
+  --algorithm qtran \
+  --suite smax \
+  --env 3s5z \
+  --steps 128 \
+  --num-envs 16 \
+  --total-timesteps 5000000 \
+  --gpus 0 \
+  --project jaxmarl \
+  --wandb-mode online
+
+
+# ====================================================
+# 10. QPLEX on SMAX 3s5z
+# ====================================================
+XLA_PYTHON_CLIENT_PREALLOCATE=true \
+python -m baselines.cli \
+  --algorithm qplex \
+  --suite smax \
+  --env 3s5z \
+  --steps 128 \
+  --num-envs 16 \
+  --total-timesteps 5000000 \
+  --gpus 0 \
+  --project jaxmarl \
+  --wandb-mode online
+
+
+# ====================================================
+# 11. MADDPG on SMAX 3s5z
+# ====================================================
+XLA_PYTHON_CLIENT_PREALLOCATE=true \
+python -m baselines.cli \
+  --algorithm maddpg \
+  --suite smax \
+  --env 3s5z \
+  --steps 128 \
+  --num-envs 16 \
+  --total-timesteps 5000000 \
+  --gpus 0 \
+  --project jaxmarl \
+  --wandb-mode online
+
+
+# ====================================================
+# 12. HAPPO on SMAX 3s5z
+# ====================================================
+XLA_PYTHON_CLIENT_PREALLOCATE=true \
+python -m baselines.cli \
+  --algorithm happo \
+  --suite smax \
+  --env 3s5z \
+  --steps 128 \
+  --num-envs 16 \
+  --total-timesteps 5000000 \
+  --gpus 0 \
+  --project jaxmarl \
+  --wandb-mode online
