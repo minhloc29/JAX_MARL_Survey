@@ -16,10 +16,8 @@ ENT_COEF: 0.01
 MAX_GRAD_NORM: 10.0
 ANNEAL_LR: True
 
-# Flow-matching / consistency loss scaling
-FLOW_COEF: 0.2            # scale on the (unreferenced) velocity regression loss
-ZERO_NOISE_COEF: 1.0      # teach the one-step flow the right action at zero noise
-                          # so the deterministic greedy-eval policy is trained
+# Flow-matching regularization scaling
+FLOW_COEF: 0.2            # scale on the velocity-regression term that shapes vf_net
 
 # Architecture
 HIDDEN_DIM: 128

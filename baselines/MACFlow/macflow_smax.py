@@ -94,6 +94,7 @@ class MACFlowModel(nn.Module):
     action_dim: int
     n_agents: int
     hidden_dim: int = 128
+    t_embed_freqs: int = 8
 
     def setup(self):
         self.vf_net = VectorFieldNet(action_dim=self.action_dim, hidden_dim=self.hidden_dim)
@@ -110,9 +111,12 @@ class MACFlowModel(nn.Module):
         return self.critic(flat_obs)
 
     def init_all(self, obs: jax.Array, avail_actions: jax.Array, noise: jax.Array):
-        pi, value = self(obs, avail_actions, noise)
-        t_dummy = sinusoidal_time_embed(jnp.zeros((*obs.shape[:-1], 1)))
+        t_dummy = sinusoidal_time_embed(
+            jnp.zeros((*obs.shape[:-1], 1)), num_freqs=self.t_embed_freqs
+        )
         _ = self.vf_net(obs, noise, t_dummy)
+        _ = self.onestep_net(obs, noise)
+        pi, value = self(obs, avail_actions, noise)
         return pi, value
 
     def __call__(
@@ -120,9 +124,33 @@ class MACFlowModel(nn.Module):
         obs: jax.Array,
         avail_actions: jax.Array,
         noise: jax.Array,
+        flow_steps: int = 5,
     ) -> tuple[distrax.Categorical, jax.Array]:
+        """Sample policy logits by pushing a noise source through the vector field.
+
+        Starts from ``noise`` (an ``(..., action_dim)`` sample -- typically ``N(0,I)``
+        at rollout, zeros at greedy eval) and integrates the learned vector field
+        ``x_{t'} = x_t + v(x_t, t) * dt`` for ``flow_steps`` Euler steps, using a
+        shared PiNet decoder to map the transported point to per-agent logits.
+        """
         batch_size, n_agents, _ = obs.shape
-        logits = self.onestep_net(obs, noise)
+        # Broadcast the per-step time schedules. Each agent shares one transport.
+        if noise.ndim == 3:
+            x = noise
+        else:
+            x = jnp.repeat(noise[:, None, :], n_agents, axis=1)
+        x = x.astype(jnp.float32)
+        t = jnp.linspace(0.0, 1.0, flow_steps)
+        dt = 1.0 / flow_steps
+        for ti in t:
+            t_embed = sinusoidal_time_embed(
+                jnp.full((batch_size, n_agents, 1), ti),
+                num_freqs=self.t_embed_freqs,
+            )
+            vel = self.vf_net(obs, x, t_embed)
+            x = x + vel * dt
+        logits = self.onestep_net(obs, x)
+
         large_neg = -1e10
         masked_logits = jnp.where(avail_actions > 0.5, logits, large_neg)
         pi = distrax.Categorical(logits=masked_logits)
@@ -133,10 +161,10 @@ class MACFlowModel(nn.Module):
         return pi, value
 
     def get_greedy_actions(
-        self, obs: jax.Array, avail_actions: jax.Array
+        self, obs: jax.Array, avail_actions: jax.Array, flow_steps: int = 5
     ) -> jax.Array:
-        dummy_noise = jnp.zeros((*obs.shape[:-1], self.action_dim))
-        pi, _ = self(obs, avail_actions, dummy_noise)
+        dummy_noise = jnp.zeros((obs.shape[0], self.action_dim))
+        pi, _ = self(obs, avail_actions, dummy_noise, flow_steps=flow_steps)
         return jnp.argmax(pi.logits, axis=-1)
 
 
@@ -182,6 +210,7 @@ def make_train(config: dict):
             action_dim=action_dim,
             n_agents=num_agents,
             hidden_dim=config["HIDDEN_DIM"],
+            t_embed_freqs=int(config["T_EMBED_FREQUENCIES"]),
         )
 
         rng, rng_init = jax.random.split(rng)
@@ -243,6 +272,7 @@ def make_train(config: dict):
                     obs=last_obs,
                     avail_actions=avail_actions,
                     noise=noise,
+                    flow_steps=int(config["FLOW_STEPS"]),
                 )
                 action = pi.sample(seed=rng_act)
                 log_prob = pi.log_prob(action)
@@ -290,6 +320,7 @@ def make_train(config: dict):
                 obs=last_obs,
                 avail_actions=avail_actions,
                 noise=dummy_noise,
+                flow_steps=int(config["FLOW_STEPS"]),
             )
 
             def _calculate_gae(traj_batch, last_val, last_done):
@@ -336,6 +367,7 @@ def make_train(config: dict):
                             obs=traj_batch.obs,
                             avail_actions=traj_batch.avail_actions,
                             noise=traj_batch.noise,
+                            flow_steps=int(config["FLOW_STEPS"]),
                         )
                         log_prob = pi.log_prob(traj_batch.action)
 
@@ -365,15 +397,21 @@ def make_train(config: dict):
 
                         entropy = pi.entropy().mean()
 
-                        # 2. Flow Matching Loss
-                        rng_x0, rng_t, rng_distill = jax.random.split(batch_rng, 3)
+                        # 2. Flow-Matching Regression (regularizes the vector field)
+                        # Conditional path: transport the Gaussian source to a one-hot
+                        # of the taken action. vf_net is shared with the PPO policy path
+                        # (its endpoint logits), so this gradient is not dead weight --
+                        # it shapes the transport that PPO then re-weights by reward.
+                        rng_x0, rng_t = jax.random.split(batch_rng, 2)
                         x_1 = jax.nn.one_hot(traj_batch.action, action_dim)
                         x_0 = jax.random.normal(rng_x0, x_1.shape)
                         t_scalar = jax.random.uniform(rng_t, (*x_1.shape[:-1], 1))
                         x_t = (1.0 - t_scalar) * x_0 + t_scalar * x_1
                         target_vel = x_1 - x_0
 
-                        t_embed = sinusoidal_time_embed(t_scalar, num_freqs=config["T_EMBED_FREQUENCIES"])
+                        t_embed = sinusoidal_time_embed(
+                            t_scalar, num_freqs=config["T_EMBED_FREQUENCIES"]
+                        )
                         pred_vel = model.apply(
                             params,
                             obs=traj_batch.obs,
@@ -383,58 +421,23 @@ def make_train(config: dict):
                         )
                         bc_flow_loss = jnp.mean(jnp.square(pred_vel - target_vel))
 
-                        # 3. Flow Distillation Loss (one-step model distills target actions)
-                        noises_distill = jax.random.normal(rng_distill, x_1.shape)
-                        onestep_logits = model.apply(
-                            params,
-                            obs=traj_batch.obs,
-                            noise=noises_distill,
-                            method=model.onestep_flow,
-                        )
-                        distill_loss = jnp.mean(
-                            optax.softmax_cross_entropy_with_integer_labels(
-                                logits=onestep_logits,
-                                labels=traj_batch.action,
-                            )
-                        )
-
-                        # 4. Deterministic-policy consistency: teach the one-step flow
-                        #    to output the right action at ZERO noise (matching the
-                        #    greedy eval noise), closing the eval/train gap.
-                        onestep_logits_zero = model.apply(
-                            params,
-                            obs=traj_batch.obs,
-                            noise=jnp.zeros_like(traj_batch.noise),
-                            method=model.onestep_flow,
-                        )
-                        zero_noise_loss = jnp.mean(
-                            optax.softmax_cross_entropy_with_integer_labels(
-                                logits=onestep_logits_zero,
-                                labels=traj_batch.action,
-                            )
-                        )
-
                         total_loss = (
                             actor_loss
                             + config["VF_COEF"] * critic_loss
                             - config["ENT_COEF"] * entropy
                             + config["FLOW_COEF"] * bc_flow_loss
-                            + config["ALPHA"] * distill_loss
-                            + config["ZERO_NOISE_COEF"] * zero_noise_loss
                         )
                         return total_loss, (
                             actor_loss,
                             critic_loss,
                             entropy,
                             bc_flow_loss,
-                            distill_loss,
-                            zero_noise_loss,
                         )
 
                     grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
-                    (loss, (a_loss, c_loss, ent, flow_l, dist_l, zero_l)), grads = grad_fn(train_state.params)
+                    (loss, (a_loss, c_loss, ent, flow_l)), grads = grad_fn(train_state.params)
                     train_state = train_state.apply_gradients(grads=grads)
-                    return train_state, (loss, a_loss, c_loss, ent, flow_l, dist_l, zero_l)
+                    return train_state, (loss, a_loss, c_loss, ent, flow_l)
 
                 train_state, traj_batch, advantages, targets, rng = update_state
                 rng, rng_perm, rng_minibatch = jax.random.split(rng, 3)
@@ -460,7 +463,7 @@ def make_train(config: dict):
                 minibatch_rngs = jax.random.split(rng_minibatch, config["NUM_MINIBATCHES"])
                 full_minibatch_info = (*minibatches, minibatch_rngs)
 
-                train_state, (loss, a_loss, c_loss, ent, flow_l, dist_l, zero_l) = jax.lax.scan(
+                train_state, (loss, a_loss, c_loss, ent, flow_l) = jax.lax.scan(
                     _update_minibatch, train_state, full_minibatch_info
                 )
                 return (train_state, traj_batch, advantages, targets, rng), (
@@ -469,12 +472,10 @@ def make_train(config: dict):
                     c_loss,
                     ent,
                     flow_l,
-                    dist_l,
-                    zero_l,
                 )
 
             update_state = (train_state, traj_batch, advantages, targets, rng)
-            update_state, (loss, a_loss, c_loss, ent, flow_l, dist_l, zero_l) = jax.lax.scan(
+            update_state, (loss, a_loss, c_loss, ent, flow_l) = jax.lax.scan(
                 _update_epoch, update_state, None, length=config["UPDATE_EPOCHS"]
             )
             train_state = update_state[0]
@@ -491,6 +492,7 @@ def make_train(config: dict):
                         train_state.params,
                         obs=obs,
                         avail_actions=avail,
+                        flow_steps=int(config["FLOW_STEPS"]),
                         method=model.get_greedy_actions,
                     )
 
@@ -520,8 +522,6 @@ def make_train(config: dict):
                 "critic_loss": c_loss.mean(),
                 "entropy": ent.mean(),
                 "bc_flow_loss": flow_l.mean(),
-                "distill_loss": dist_l.mean(),
-                "zero_noise_loss": zero_l.mean(),
                 "returned_won_episode": jnp.mean(traj_batch.info["returned_won_episode"]),
                 "returned_episode_returns": jnp.mean(
                     traj_batch.info["returned_episode_returns"]
