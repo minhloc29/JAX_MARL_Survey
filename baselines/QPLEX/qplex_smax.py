@@ -405,10 +405,33 @@ def make_train(config: dict):
     )
 
     def train(rng: jax.Array):
-        model = QPLEXModel(
+        # FIX (init): the old code built AgentQNet/DMAQQattenMixer inside
+        # QPLEXModel.setup(), then called model.agent_net.init / model.mixer.apply
+        # from OUTSIDE init/apply. setup()-created submodules are lazy -- they do
+        # not exist until the parent's init/apply runs -- so those calls raise
+        # `QPLEXModel has no attribute agent_net`. Build each net as a standalone
+        # @nn.compact module instead (same as the working SABLE/BiCNet/DICG
+        # baselines) so .init/.apply work directly, keeping the params split
+        # {"agent": ..., "mixer": ...} intact.
+        agent_net = AgentQNet(
             action_dim=action_dim,
+            hidden_dim=int(config["HIDDEN_DIM"]),
+        )
+        mixer = DMAQQattenMixer(
             n_agents=num_agents,
-            config=config,
+            action_dim=action_dim,
+            embed_dim=config["MIXING_EMBED_DIM"],
+            hypernet_embed=config["HYPERNET_EMBED"],
+            adv_hypernet_embed=config["ADV_HYPERNET_EMBED"],
+            n_head=config["N_HEAD"],
+            num_kernel=config["NUM_KERNEL"],
+            attend_reg_coef=config["ATTEND_REG_COEF"],
+            weighted_head=config.get("WEIGHTED_HEAD", True),
+            normalize_head_weights=config.get("NORMALIZE_HEAD_WEIGHTS", False),
+            state_bias=config.get("STATE_BIAS", True),
+            nonlinear=config.get("NONLINEAR", False),
+            is_minus_one=config.get("IS_MINUS_ONE", True),
+            q_tot_clip=config.get("Q_TOT_CLIP", None),
         )
 
         # Recurrence is required for SMAX partial observability. Hidden state is
@@ -424,7 +447,7 @@ def make_train(config: dict):
         init_h = ScannedRNN.initialize_carry(hidden_dim, num_agents, 1)  # (n_agent, batch, hid)
         init_obs_a = jnp.zeros((num_agents, 1, 1, aug_dim))
         init_done_a = jnp.zeros((num_agents, 1, 1), dtype=jnp.float32)
-        agent_params = model.agent_net.init(
+        agent_params = agent_net.init(
             rng_a,
             init_h,
             init_obs_a,
@@ -438,7 +461,7 @@ def make_train(config: dict):
         init_m_max = jnp.zeros((1, num_agents))
         init_m_st = jnp.zeros((1, state_dim))
         init_m_oh = jnp.zeros((1, num_agents, action_dim))
-        mixer_params = model.mixer.init(
+        mixer_params = mixer.init(
             rng_m, init_m_ch, init_m_max, init_m_st, init_m_obs, init_m_oh
         )
         params = {"agent": agent_params, "mixer": mixer_params}
@@ -448,7 +471,7 @@ def make_train(config: dict):
             optax.adam(learning_rate=config["LR"], eps=1e-5),
         )
         train_state = CustomTrainState.create(
-            apply_fn=model.apply, params=params, target_params=params, tx=tx
+            apply_fn=None, params=params, target_params=params, tx=tx
         )
 
         # Replay buffer: Flashbax trajectory buffer stores time-ordered sequences
@@ -508,7 +531,7 @@ def make_train(config: dict):
                 done[None, None, :], (num_agents, 1, done.shape[0])
             )  # (n_agent, 1, n_env)
             new_hidden, q_vals = jax.vmap(
-                model.agent_net.apply, in_axes=(None, 0, 0, 0)
+                agent_net.apply, in_axes=(None, 0, 0, 0)
             )(params["agent"], hidden, obs_a, done_a)
             # new_hidden: (n_agent, n_env, hid); q_vals: (n_agent, 1, n_env, n_act)
             q_vals = q_vals[:, 0, :, :]
@@ -624,14 +647,14 @@ def make_train(config: dict):
                 obs_for_mix = add_agent_id(batch.obs, num_agents)
 
                 # target net Q over the stored sequence (used for bootstrapping).
-                _, q_next_target = jax.vmap(model.agent_net.apply, in_axes=(None, 0, 0, 0))(
+                _, q_next_target = jax.vmap(agent_net.apply, in_axes=(None, 0, 0, 0))(
                     train_state.target_params["agent"], init_hs, _obs, _dones
                 )  # (n_agent, time, batch, n_act)
 
                 # target agent Q function used under both live (double-Q argmax) and
                 # target (plain) action selection.
                 def _qs(params_):
-                    _, q = jax.vmap(model.agent_net.apply, in_axes=(None, 0, 0, 0))(
+                    _, q = jax.vmap(agent_net.apply, in_axes=(None, 0, 0, 0))(
                         params_["agent"], init_hs, _obs, _dones
                     )
                     return q
@@ -660,7 +683,7 @@ def make_train(config: dict):
                 # RNN hidden memory to align with bootstrap t->t+1 we mix the target
                 # net's q_next over the *stored* sequence shifted by one.
                 q_tot_next, _ = jax.vmap(
-                    model.mixer.apply, in_axes=(None, 0, 0, 0, 0, 0)
+                    mixer.apply, in_axes=(None, 0, 0, 0, 0, 0)
                 )(train_state.target_params["mixer"], q_next_t, q_next_t,
                   batch.state, obs_for_mix, next_act_oh)
 
@@ -679,7 +702,7 @@ def make_train(config: dict):
                     qq_t = jnp.moveaxis(q_qc, 0, -1)   # (time, batch, n_agent)
                     qm_t = jnp.moveaxis(q_qm, 0, -1)
                     q_tot_l, reg_l = jax.vmap(
-                        model.mixer.apply, in_axes=(None, 0, 0, 0, 0, 0)
+                        mixer.apply, in_axes=(None, 0, 0, 0, 0, 0)
                     )(params_["mixer"], qq_t, qm_t, batch.state, obs_for_mix, chosen_oh)
                     td_loss = jnp.mean(jnp.square(q_tot_l[:-1] - targets))
                     reg_l = jnp.mean(reg_l)
@@ -736,7 +759,7 @@ def make_train(config: dict):
                         done[None, None, :], (num_agents, 1, obs.shape[0])
                     )
                     new_hidden, q_vals = jax.vmap(
-                        model.agent_net.apply, in_axes=(None, 0, 0, 0)
+                        agent_net.apply, in_axes=(None, 0, 0, 0)
                     )(train_state.params["agent"], cur_hidden, obs_a, done_a)
                     q_vals = q_vals[:, 0, :, :]                # (n_agent, n_env, n_act)
                     q_vals = jnp.moveaxis(q_vals, 0, 1)       # (n_env, n_agent, n_act)
