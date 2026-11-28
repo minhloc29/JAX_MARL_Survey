@@ -163,7 +163,14 @@ class MACFlowModel(nn.Module):
     def get_greedy_actions(
         self, obs: jax.Array, avail_actions: jax.Array, flow_steps: int = 5
     ) -> jax.Array:
-        dummy_noise = jnp.zeros((obs.shape[0], self.action_dim))
+        # FIX: use a *per-agent* flow source, matching the training-time layout.
+        # The old code passed a 2D (n_env, act_dim) zero and let __call__ broadcast
+        # ONE source vector across ALL agents (`noise[:, None, :]`), collapsing the
+        # joint action onto a single shared transport. Making the source
+        # (n_env, n_agents, act_dim) keeps each agent on its own transport, as in
+        # the training rollout. (Zero source = deterministic greedy; to match the
+        # training noise distribution instead, sample N(0,I) here and average.)
+        dummy_noise = jnp.zeros((*obs.shape[:2], self.action_dim))
         pi, _ = self(obs, avail_actions, dummy_noise, flow_steps=flow_steps)
         return jnp.argmax(pi.logits, axis=-1)
 

@@ -158,6 +158,7 @@ class QattenWeight(nn.Module):
     n_head: int = 4
     attend_reg_coef: float = 0.001
     weighted_head: bool = True
+    normalize_head_weights: bool = False
     state_bias: bool = True
     nonlinear: bool = False
 
@@ -194,6 +195,13 @@ class QattenWeight(nn.Module):
             w_head = nn.Dense(self.hypernet_embed, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0))(state)
             w_head = nn.relu(w_head)
             w_head = jnp.abs(nn.Dense(self.n_head, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0))(w_head))
+            # FIX (runaway Q_tot): the raw |Dense| head weights are unbounded, so
+            # w_final = sum_heads(head_attend * w_head) can grow without limit and the
+            # bootstrap feeds ever-larger targets back into itself (td_loss diverges).
+            # When normalize_head_weights is on, softmax the abs weights across the
+            # head axis so each attention head contributes a magnitude in [0,1].
+            if self.normalize_head_weights:
+                w_head = jax.nn.softmax(w_head, axis=-1)
             head_attend = head_attend * w_head[:, :, None]
 
         w_final = jnp.sum(head_attend, axis=1) + 1e-10  # (batch, n_agents)
@@ -248,9 +256,11 @@ class DMAQQattenMixer(nn.Module):
     num_kernel: int = 4
     attend_reg_coef: float = 0.001
     weighted_head: bool = True
+    normalize_head_weights: bool = False
     state_bias: bool = True
     nonlinear: bool = False
     is_minus_one: bool = True
+    q_tot_clip: float | None = None
 
     @nn.compact
     def __call__(
@@ -268,6 +278,7 @@ class DMAQQattenMixer(nn.Module):
             n_head=self.n_head,
             attend_reg_coef=self.attend_reg_coef,
             weighted_head=self.weighted_head,
+            normalize_head_weights=self.normalize_head_weights,
             state_bias=self.state_bias,
             nonlinear=self.nonlinear,
         )(agent_qs, state, obs)
@@ -292,6 +303,12 @@ class DMAQQattenMixer(nn.Module):
             adv_tot = jnp.sum(adv_q * adv_w, axis=-1)
 
         q_tot = v_tot + adv_tot
+        # FIX (runaway Q_tot): when enabled, clamp the joint value before it feeds
+        # the next bootstrap target, so Q_tot can't diverge unboundedly and push
+        # td_loss into the hundreds (observed). Clipping the *estimate* (not just
+        # the grad norm, which is already clipped) bounds the self-amplifying loop.
+        if self.q_tot_clip is not None:
+            q_tot = jnp.clip(q_tot, -self.q_tot_clip, self.q_tot_clip)
         return q_tot, attend_mag_regs
 
 
@@ -315,9 +332,11 @@ class QPLEXModel(nn.Module):
             num_kernel=self.config["NUM_KERNEL"],
             attend_reg_coef=self.config["ATTEND_REG_COEF"],
             weighted_head=self.config.get("WEIGHTED_HEAD", True),
+            normalize_head_weights=self.config.get("NORMALIZE_HEAD_WEIGHTS", False),
             state_bias=self.config.get("STATE_BIAS", True),
             nonlinear=self.config.get("NONLINEAR", False),
             is_minus_one=self.config.get("IS_MINUS_ONE", True),
+            q_tot_clip=self.config.get("Q_TOT_CLIP", None),
         )
 
     def agent_qs(
@@ -541,15 +560,19 @@ def make_train(config: dict):
                 next_avail_dict = jax.vmap(env.get_avail_actions)(env_state.env_state)
                 next_avail = dict_to_agent_array(next_avail_dict, env.agents).astype(jnp.float32)
 
-                # The carried hidden state for the next step is the GRU state after
-                # processing obs_t (``new_hidden``); the next step will feed obs_{t+1}.
+                # Store the RNN reset signal in the buffer: the done that was in
+                # effect when computing Q for ``obs`` (i.e. the *prior* step's done,
+                # ``last_done``). This is the same convention as ``qmix_rnn`` (guideline
+                # #3): the GRU resets on this flag, and the sequence is >1 long so a
+                # one-step bootstrap can shift by one. ``global_done`` (this step's
+                # terminal) is carried into the next scan iteration as its reset.
                 trans = Transition(
                     obs=last_obs,
                     state=last_state,
                     actions=actions,
                     avail_actions=avail_actions,
                     reward=team_reward,
-                    done=global_done,
+                    done=last_done,
                     next_obs=next_obs,
                     next_state=next_state,
                     next_avail=next_avail,
@@ -584,80 +607,81 @@ def make_train(config: dict):
                 return _learn_parts(train_state, batch)
 
             def _learn_parts(train_state, batch):
+                # batch: (time, batch_size, ...), time == axis 0 (qmix_rnn convention).
                 timesteps = batch.obs.shape[0]
                 n_batch = batch.obs.shape[1]
                 init_hs = ScannedRNN.initialize_carry(hidden_dim, num_agents, n_batch)
 
-                _obs = agent_major_obs(batch.obs, num_agents)
-                _next_obs = agent_major_obs(batch.next_obs, num_agents)
-                _actions = jnp.moveaxis(batch.actions, 2, 0)
-                _avail = jnp.moveaxis(batch.avail_actions, 2, 0)
-                _next_avail = jnp.moveaxis(batch.next_avail, 2, 0)
+                # Stored obs/dones, agent-major. Both online and target nets are
+                # unrolled over the SAME stored sequence so episode resets (via
+                # ``dones`` inside the GRU) are applied identically (guideline #3).
+                _obs = agent_major_obs(batch.obs, num_agents)     # (n_agent, time, batch, aug)
+                _actions = jnp.moveaxis(batch.actions, 2, 0)      # (n_agent, time, batch)
+                _avail = jnp.moveaxis(batch.avail_actions, 2, 0)  # (n_agent, time, batch, n_act)
                 _dones = jnp.broadcast_to(batch.done[None, :, :], (num_agents, timesteps, n_batch))
 
                 # mixer obs: (time, batch, n_agent, aug_dim) -- agent axis kept inner
                 obs_for_mix = add_agent_id(batch.obs, num_agents)
-                next_obs_for_mix = add_agent_id(batch.next_obs, num_agents)
 
-                # online agent Q over the batch's observations (current params):
-                # used for both the value loss and (optionally) double-Q action selection.
-                def _online_qs(params_):
-                    h, q = jax.vmap(model.agent_net.apply, in_axes=(None, 0, 0, 0))(
+                # target net Q over the stored sequence (used for bootstrapping).
+                _, q_next_target = jax.vmap(model.agent_net.apply, in_axes=(None, 0, 0, 0))(
+                    train_state.target_params["agent"], init_hs, _obs, _dones
+                )  # (n_agent, time, batch, n_act)
+
+                # target agent Q function used under both live (double-Q argmax) and
+                # target (plain) action selection.
+                def _qs(params_):
+                    _, q = jax.vmap(model.agent_net.apply, in_axes=(None, 0, 0, 0))(
                         params_["agent"], init_hs, _obs, _dones
                     )
                     return q
 
-                # (dead pre-grad mixer forward removed)
-                # one-step bootstrap over the sequence (qmix_rnn convention):
-                # target uses reward[t] + gamma*(1-done[t]) * Q_target[t+1].
-                # We compute target Q_tot at t+1 via the target net unrolled over the
-                # same sequence, shifting by one.
-                _, q_next_targ = jax.vmap(model.agent_net.apply, in_axes=(None, 0, 0, 0))(
-                    train_state.target_params["agent"], init_hs, _next_obs, _dones
-                )  # (n_agent, time, batch, n_act)
+                q_online = _qs(train_state.params)
 
-                if config.get("DOUBLE_Q", True):
-                    _, q_next_online = jax.vmap(model.agent_net.apply, in_axes=(None, 0, 0, 0))(
-                        train_state.params["agent"], init_hs, _next_obs, _dones
-                    )
-                    next_act = jnp.argmax(
-                        jnp.where(_next_avail > 0.5, q_next_online, -1e10), axis=-1
-                    )
-                else:
-                    next_act = jnp.argmax(
-                        jnp.where(_next_avail > 0.5, q_next_targ, -1e10), axis=-1
-                    )
-                next_act_oh = jax.nn.one_hot(next_act, action_dim)  # (n_agent, time, batch, act)
-                next_chosen = jnp.take_along_axis(q_next_targ, next_act[..., None], axis=-1).squeeze(-1)
-                next_max = jnp.max(jnp.where(_next_avail > 0.5, q_next_targ, -1e10), axis=-1)
+                def _masked_argmax(q):
+                    return jnp.argmax(jnp.where(_avail > 0.5, q, -1e10), axis=-1)
 
-                next_chosen_t = jnp.moveaxis(next_chosen, 0, -1)
-                next_max_t = jnp.moveaxis(next_max, 0, -1)
-                next_act_oh_t = jnp.moveaxis(next_act_oh, 0, -1)
+                next_act = (
+                    _masked_argmax(q_online) if config.get("DOUBLE_Q", True)
+                    else _masked_argmax(q_next_target)
+                )
+                q_next = jnp.take_along_axis(
+                    q_next_target, next_act[..., None], axis=-1
+                ).squeeze(-1)  # (n_agent, time, batch)
+
+                # Mixer for the live Q_tot and target Q_tot (agent axis inner).
+                q_next_t = jnp.moveaxis(q_next, 0, -1)      # (time, batch, n_agent)
+                chosen_oh = jax.nn.one_hot(batch.actions, action_dim)  # (time, batch, n_agent, act)
+                next_act_oh = jnp.moveaxis(
+                    jax.nn.one_hot(next_act, action_dim), 0, -1
+                )  # (time, batch, n_agent, act)
+
+                # Target Q_tot at the next state, under the argmax actions. For the
+                # RNN hidden memory to align with bootstrap t->t+1 we mix the target
+                # net's q_next over the *stored* sequence shifted by one.
                 q_tot_next, _ = jax.vmap(
                     model.mixer.apply, in_axes=(None, 0, 0, 0, 0, 0)
-                )(train_state.target_params["mixer"], next_chosen_t, next_max_t,
-                  batch.next_state, next_obs_for_mix, next_act_oh_t)
+                )(train_state.target_params["mixer"], q_next_t, q_next_t,
+                  batch.state, obs_for_mix, next_act_oh)
 
-                # reward/done at step t bootstrap to q at step t+1.
-                # Use dones[:] reset so a done at t zeroes the t->t+1 term.
+                # one-step bootstrap: target[t] = r[t] + gamma*(1-done[t]) * Q_tot[t+1].
+                # ``dones`` stored are the *previous-step* dones used to reset the GRU,
+                # so they correctly mask the t -> t+1 bootstrapping (guideline #3).
                 targets = jax.lax.stop_gradient(
-                    batch.reward
-                    + config["GAMMA"] * (1.0 - batch.done) * q_tot_next
+                    batch.reward[:-1]
+                    + config["GAMMA"] * (1.0 - batch.done[:-1]) * q_tot_next[1:]
                 )
 
-                chosen_oh_mix = jax.nn.one_hot(batch.actions, action_dim)  # (time, batch, n_agent, act)
-
                 def _loss_fn(params_):
-                    q_q = _online_qs(params_)
+                    q_q = _qs(params_)
                     q_qc = jnp.take_along_axis(q_q, _actions[..., None], axis=-1).squeeze(-1)
                     q_qm = jnp.max(jnp.where(_avail > 0.5, q_q, -1e10), axis=-1)
-                    qq_t = jnp.moveaxis(q_qc, 0, -1)
+                    qq_t = jnp.moveaxis(q_qc, 0, -1)   # (time, batch, n_agent)
                     qm_t = jnp.moveaxis(q_qm, 0, -1)
                     q_tot_l, reg_l = jax.vmap(
                         model.mixer.apply, in_axes=(None, 0, 0, 0, 0, 0)
-                    )(params_["mixer"], qq_t, qm_t, batch.state, obs_for_mix, chosen_oh_mix)
-                    td_loss = jnp.mean(jnp.square(q_tot_l - targets))
+                    )(params_["mixer"], qq_t, qm_t, batch.state, obs_for_mix, chosen_oh)
+                    td_loss = jnp.mean(jnp.square(q_tot_l[:-1] - targets))
                     reg_l = jnp.mean(reg_l)
                     return td_loss + reg_l, (td_loss, reg_l)
 

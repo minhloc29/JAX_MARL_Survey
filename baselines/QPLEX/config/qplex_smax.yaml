@@ -26,6 +26,10 @@ N_HEAD: 4
 NUM_KERNEL: 4
 ATTEND_REG_COEF: 0.001
 WEIGHTED_HEAD: True
+# Runaway-Q_tot mitigations (default OFF to preserve original behavior).
+# Enable one or both to A/B-test against the divergence observed in td_loss.
+NORMALIZE_HEAD_WEIGHTS: False  # softmax |w_head| across heads -> bounded w_final
+Q_TOT_CLIP: 10.0               # clip Q_tot to [-x, x]; caps the value estimate against runaway
 STATE_BIAS: True
 NONLINEAR: False
 IS_MINUS_ONE: True
