@@ -9,6 +9,7 @@ Based on:
 from __future__ import annotations
 
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,7 @@ from omegaconf import OmegaConf
 
 import wandb
 from baselines.metrics import (
-    greedy_eval_rollout_multiseed,
+    greedy_eval_rollout_stateful,
     log_metrics,
 )
 from jaxmarl.environments.smax import HeuristicEnemySMAX, map_name_to_scenario
@@ -46,34 +47,106 @@ def dict_to_agent_array(d: dict, agent_list: list[str]) -> jax.Array:
     return jnp.stack([d[agent] for agent in agent_list], axis=1)
 
 
+def add_agent_id(obs: jax.Array, n_agents: int) -> jax.Array:
+    """Append a per-position one-hot agent id along the last (agent) axis.
+
+    ``obs`` has shape (..., n_agents, obs_dim); the result is (..., n_agents,
+    obs_dim + n_agents). This is applied *before* the shared-weights recurrent
+    agent network so each agent remains distinguishable.
+    """
+    ids = jnp.broadcast_to(
+        jnp.eye(n_agents, dtype=obs.dtype)[None, ...],
+        obs.shape[:-1] + (n_agents,),
+    )
+    return jnp.concatenate([obs, ids], axis=-1)
+
+
+def agent_major_obs(obs: jax.Array, n_agents: int) -> jax.Array:
+    """Augment obs with agent id and reorder to agent-major for the shared net.
+
+    ``obs``: (time, batch, n_agents, obs_dim) -> (n_agents, time, batch,
+    obs_dim + n_agents).
+    """
+    obs_aug = add_agent_id(obs, n_agents)
+    return jnp.moveaxis(obs_aug, 2, 0)
+
+
 # =============================================================================
 # QPLEX Networks (Flax Linen)
 # =============================================================================
 
+class ScannedRNN(nn.Module):
+    """Scan-compatible GRU cell so a recurrent agent compiles under ``lax.scan``.
+
+    Mirrors the framework's own DRQN baselines (``qmix_rnn`` / ``vdn_rnn``): the
+    cell is stateless across ``lax.scan`` iterations and resets its hidden state
+    whenever the episode ends, avoiding spurious memory bleed between episodes.
+    """
+
+    @partial(
+        nn.scan,
+        variable_broadcast="params",
+        in_axes=0,
+        out_axes=0,
+        split_rngs={"params": False},
+    )
+    @nn.compact
+    def __call__(self, carry, x):
+        ins, resets = x
+        rnn_state = carry
+        hidden_size = ins.shape[-1]
+        rnn_state = jnp.where(
+            resets[:, np.newaxis],
+            self.initialize_carry(hidden_size, *ins.shape[:-1]),
+            rnn_state,
+        )
+        new_rnn_state, y = nn.GRUCell(hidden_size)(rnn_state, ins)
+        return new_rnn_state, y
+
+    @staticmethod
+    def initialize_carry(hidden_size, *batch_size):
+        # Use a dummy key since the default state init fn is just zeros.
+        return nn.GRUCell(hidden_size, parent=None).initialize_carry(
+            jax.random.PRNGKey(0), (*batch_size, hidden_size)
+        )
+
+
 class AgentQNet(nn.Module):
-    """Per-agent Q-network returning Q_i(o_i, a_i)."""
+    """Recurrent per-agent Q-network returning Q_i(o_i, a_i).
+
+    SMAX is partially observable (agents only see units within sight range), so
+    a stateless MLP has no memory of which enemy it has been trading with and
+    collapses to ~0 win rate on ``3s5z``. This DRQN wraps the MLP in a ``GRUCell``
+    (``ScannedRNN``). Mirroring ``qmix_rnn`` / ``vdn_rnn``: parameters are shared
+    across agents (``vmap`` over the agent axis) and the agent one-hot id is
+    injected into the observation before the network (see
+    :func:`add_agent_id`). Control-scope: ``HeuristicEnemy`` wraps the env so the
+    network acts for the allies only (enemies are heuristic).
+    """
 
     action_dim: int
-    n_agents: int
     hidden_dim: int = 128
-    add_agent_id: bool = True
+    init_scale: float = 1.0
 
     @nn.compact
-    def __call__(self, obs: jax.Array) -> jax.Array:
-        if self.add_agent_id:
-            ids = jnp.broadcast_to(
-                jnp.eye(self.n_agents, dtype=obs.dtype)[None, :, :],
-                obs.shape[:-1] + (self.n_agents,),
-            )
-            x = jnp.concatenate([obs, ids], axis=-1)
-        else:
-            x = obs
+    def __call__(self, hidden: jax.Array, obs: jax.Array, dones: jax.Array) -> tuple[jax.Array, jax.Array]:
+        # obs: (time, batch, obs_dim+a n), hidden: (batch, hidden_dim), dones: (time, batch)
+        embedding = nn.Dense(
+            self.hidden_dim,
+            kernel_init=orthogonal(np.sqrt(2)),
+            bias_init=constant(0.0),
+        )(obs)
+        embedding = nn.relu(embedding)
 
-        x = nn.Dense(self.hidden_dim, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0))(x)
-        x = nn.relu(x)
-        x = nn.Dense(self.hidden_dim, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0))(x)
-        x = nn.relu(x)
-        return nn.Dense(self.action_dim, kernel_init=orthogonal(0.01), bias_init=constant(0.0))(x)
+        rnn_in = (embedding, dones)
+        hidden, rnn_out = ScannedRNN()(hidden, rnn_in)
+
+        q_vals = nn.Dense(
+            self.action_dim,
+            kernel_init=orthogonal(0.01),
+            bias_init=constant(0.0),
+        )(rnn_out)
+        return hidden, q_vals
 
 
 class QattenWeight(nn.Module):
@@ -230,9 +303,7 @@ class QPLEXModel(nn.Module):
     def setup(self):
         self.agent_net = AgentQNet(
             action_dim=self.action_dim,
-            n_agents=self.n_agents,
             hidden_dim=self.config["HIDDEN_DIM"],
-            add_agent_id=self.config.get("ADD_AGENT_ID", True),
         )
         self.mixer = DMAQQattenMixer(
             n_agents=self.n_agents,
@@ -249,8 +320,12 @@ class QPLEXModel(nn.Module):
             is_minus_one=self.config.get("IS_MINUS_ONE", True),
         )
 
-    def agent_qs(self, obs: jax.Array) -> jax.Array:
-        return self.agent_net(obs)
+    def agent_qs(
+        self, hidden: jax.Array, obs: jax.Array, dones: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        # obs: (..., n_agents, obs_dim)   -> returns (hidden, q_vals)
+        hidden, q_vals = self.agent_net(hidden, obs, dones)
+        return hidden, q_vals
 
     def mix(
         self,
@@ -261,18 +336,6 @@ class QPLEXModel(nn.Module):
         actions_onehot: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         return self.mixer(chosen_qs, max_qs, state, obs, actions_onehot)
-
-    def __call__(
-        self,
-        obs: jax.Array,
-        state: jax.Array,
-        actions_onehot: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        q_vals = self.agent_net(obs)
-        chosen_qs = jnp.sum(q_vals * actions_onehot, axis=-1)
-        max_qs = jnp.max(q_vals, axis=-1)
-        q_tot, reg = self.mixer(chosen_qs, max_qs, state, obs, actions_onehot)
-        return q_vals, q_tot, reg
 
 
 # =============================================================================
@@ -329,11 +392,37 @@ def make_train(config: dict):
             config=config,
         )
 
-        rng, rng_init = jax.random.split(rng)
-        dummy_obs = jnp.zeros((1, num_agents, obs_dim))
-        dummy_state = jnp.zeros((1, state_dim))
-        dummy_act_oh = jnp.zeros((1, num_agents, action_dim))
-        params = model.init(rng_init, dummy_obs, dummy_state, dummy_act_oh)
+        # Recurrence is required for SMAX partial observability. Hidden state is
+        # (num_agents, batch, HIDDEN_DIM); the GRU is scanned over the time axis
+        # (trajectory buffer) so temporal continuity is preserved.
+        hidden_dim = int(config["HIDDEN_DIM"])
+
+        rng, rng_a, rng_m = jax.random.split(rng, 3)
+        # Init the shared-weights recurrent agent net (agent-major layout).
+        # Shape reference: hidden (n_agent, batch, hid), obs (n_agent, time, batch, aug),
+        # dones (n_agent, time, batch).
+        aug_dim = obs_dim + (num_agents if config.get("ADD_AGENT_ID", True) else 0)
+        init_h = ScannedRNN.initialize_carry(hidden_dim, num_agents, 1)  # (n_agent, batch, hid)
+        init_obs_a = jnp.zeros((num_agents, 1, 1, aug_dim))
+        init_done_a = jnp.zeros((num_agents, 1, 1), dtype=jnp.float32)
+        agent_params = model.agent_net.init(
+            rng_a,
+            init_h,
+            init_obs_a,
+            init_done_a,
+        )
+
+        # Mixer init. The mixer is vmap'd over the time axis, so each call receives a
+        # single (batch, n_agent, ...) slice; init with a batch of 1.
+        init_m_obs = jnp.zeros((1, num_agents, aug_dim))
+        init_m_ch = jnp.zeros((1, num_agents))
+        init_m_max = jnp.zeros((1, num_agents))
+        init_m_st = jnp.zeros((1, state_dim))
+        init_m_oh = jnp.zeros((1, num_agents, action_dim))
+        mixer_params = model.mixer.init(
+            rng_m, init_m_ch, init_m_max, init_m_st, init_m_obs, init_m_oh
+        )
+        params = {"agent": agent_params, "mixer": mixer_params}
 
         tx = optax.chain(
             optax.clip_by_global_norm(config["MAX_GRAD_NORM"]),
@@ -343,33 +432,38 @@ def make_train(config: dict):
             apply_fn=model.apply, params=params, target_params=params, tx=tx
         )
 
-        # Replay buffer (Flashbax flat buffer)
+        # Replay buffer: Flashbax trajectory buffer stores time-ordered sequences
+        # (needed for the RNN). Layout: data leaves are (batch, time, ...), where
+        # batch = NUM_ENVS and time = NUM_STEPS.
         dummy_trans = Transition(
             obs=jnp.zeros((num_agents, obs_dim)),
             state=jnp.zeros((state_dim,)),
             actions=jnp.zeros((num_agents,), dtype=jnp.int32),
             avail_actions=jnp.ones((num_agents, action_dim)),
             reward=jnp.zeros((), dtype=jnp.float32),
-            done=jnp.zeros((), dtype=jnp.bool_),
+            done=jnp.zeros((), dtype=jnp.float32),
             next_obs=jnp.zeros((num_agents, obs_dim)),
             next_state=jnp.zeros((state_dim,)),
             next_avail=jnp.ones((num_agents, action_dim)),
         )
-        buffer = fbx.make_flat_buffer(
-            max_length=int(config["BUFFER_SIZE"]),
-            min_length=int(config["BUFFER_BATCH_SIZE"]),
+        buffer = fbx.make_trajectory_buffer(
+            max_length_time_axis=int(config["BUFFER_SIZE"]) // int(config["NUM_ENVS"]),
+            min_length_time_axis=int(config["BUFFER_BATCH_SIZE"]),
             sample_batch_size=int(config["BUFFER_BATCH_SIZE"]),
-            add_sequences=False,
-            add_batch_size=int(config["NUM_ENVS"] * config["NUM_STEPS"]),
+            add_batch_size=int(config["NUM_ENVS"]),
+            sample_sequence_length=1,
+            period=1,
         )
         buffer_state = buffer.init(dummy_trans)
 
         rng, rng_reset = jax.random.split(rng)
         reset_rngs = jax.random.split(rng_reset, config["NUM_ENVS"])
         obs_dict, env_state = jax.vmap(env.reset)(reset_rngs)
-        last_obs = dict_to_agent_array(obs_dict, env.agents)
+        last_obs = dict_to_agent_array(obs_dict, env.agents)  # (n_env, n_agent, obs_dim)
         last_state = obs_dict["world_state"]
-        last_done = jnp.zeros(config["NUM_ENVS"], dtype=jnp.bool_)
+        last_done = jnp.zeros(config["NUM_ENVS"], dtype=jnp.float32)
+        # (n_agent, n_env, HIDDEN_DIM)
+        last_hidden = ScannedRNN.initialize_carry(hidden_dim, num_agents, config["NUM_ENVS"])
 
         def _log_update(metrics, update_index):
             log_metrics(
@@ -379,24 +473,54 @@ def make_train(config: dict):
                 * int(config["NUM_ENVS"]),
             )
 
-        def _greedy(params, obs, avail):
-            q_vals = model.apply(params, obs, method=model.agent_qs)
-            masked_q = jnp.where(avail > 0.5, q_vals, -1e10)
-            return jnp.argmax(masked_q, axis=-1)
+        def _agent_qs_greedy(hidden, params, obs, done):
+            """Per-step agent Q for action selection over all envs.
+
+            ``obs``: (n_env, n_agent, raw_dim); ``done``: (n_env,). Returns
+            (new_hidden, q_vals) with vmap over the agent axis, where q_vals is
+            (n_agent, n_env, n_actions). ``hidden`` is the carried recurrent state
+            (n_agent, n_env, HIDDEN_DIM).
+            """
+            obs_aug = add_agent_id(obs, num_agents)
+            # rearrange to agent-major for the shared-weights agent network, with a
+            # leading time axis (length 1) so ScannedRNN scans over time (axis 0).
+            obs_a = jnp.moveaxis(obs_aug, 1, 0)[:, None, :, :]   # (n_agent, 1, n_env, aug_dim)
+            done_a = jnp.broadcast_to(
+                done[None, None, :], (num_agents, 1, done.shape[0])
+            )  # (n_agent, 1, n_env)
+            new_hidden, q_vals = jax.vmap(
+                model.agent_net.apply, in_axes=(None, 0, 0, 0)
+            )(params["agent"], hidden, obs_a, done_a)
+            # new_hidden: (n_agent, n_env, hid); q_vals: (n_agent, 1, n_env, n_act)
+            q_vals = q_vals[:, 0, :, :]
+            return new_hidden, q_vals
 
         def _update_step(runner_state, update_idx):
-            train_state, buffer_state, env_state, last_obs, last_state, last_done, rng, test_state = runner_state
+            (
+                train_state,
+                buffer_state,
+                env_state,
+                last_obs,
+                last_state,
+                last_done,
+                last_hidden,
+                rng,
+                test_state,
+            ) = runner_state
             eps = eps_scheduler(train_state.n_updates)
 
-            # --- COLLECT ROLLOUT (epsilon-greedy) ---
+            # --- COLLECT ROLLOUT (epsilon-greedy, recurrent) ---
             def _env_step(carry, _):
-                env_state, last_obs, last_state, last_done, rng = carry
+                env_state, last_obs, last_state, last_done, last_hidden, rng = carry
                 rng, rng_eps, rng_rand, rng_step = jax.random.split(rng, 4)
 
                 avail_dict = jax.vmap(env.get_avail_actions)(env_state.env_state)
                 avail_actions = dict_to_agent_array(avail_dict, env.agents).astype(jnp.float32)
 
-                greedy_act = _greedy(train_state.params, last_obs, avail_actions)
+                new_hidden, q_vals = _agent_qs_greedy(last_hidden, train_state.params, last_obs, last_done)
+                q_vals = jnp.moveaxis(q_vals, 0, 1)          # (n_env, n_agent, n_act)
+                greedy_act = jnp.where(avail_actions > 0.5, q_vals, -1e10)
+                greedy_act = jnp.argmax(greedy_act, axis=-1)
 
                 rand_logits = jnp.where(avail_actions > 0, 0.0, -1e10)
                 rand_act = distrax.Categorical(logits=rand_logits).sample(seed=rng_rand)
@@ -412,11 +536,13 @@ def make_train(config: dict):
                 next_obs = dict_to_agent_array(next_obs_dict, env.agents)
                 next_state = next_obs_dict["world_state"]
                 team_reward = rewards_dict[env.agents[0]]
-                global_done = dones_dict["__all__"]
+                global_done = dones_dict["__all__"].astype(jnp.float32)
 
                 next_avail_dict = jax.vmap(env.get_avail_actions)(env_state.env_state)
                 next_avail = dict_to_agent_array(next_avail_dict, env.agents).astype(jnp.float32)
 
+                # The carried hidden state for the next step is the GRU state after
+                # processing obs_t (``new_hidden``); the next step will feed obs_{t+1}.
                 trans = Transition(
                     obs=last_obs,
                     state=last_state,
@@ -428,71 +554,112 @@ def make_train(config: dict):
                     next_state=next_state,
                     next_avail=next_avail,
                 )
-                return (env_state, next_obs, next_state, global_done, rng), (trans, infos)
+                return (
+                    env_state,
+                    next_obs,
+                    next_state,
+                    global_done,
+                    new_hidden,
+                    rng,
+                ), (trans, infos)
 
-            carry = (env_state, last_obs, last_state, last_done, rng)
+            carry = (env_state, last_obs, last_state, last_done, last_hidden, rng)
             carry, (traj_trans, infos) = jax.lax.scan(_env_step, carry, None, config["NUM_STEPS"])
-            env_state, last_obs, last_state, last_done, rng = carry
+            env_state, last_obs, last_state, last_done, last_hidden, rng = carry
 
-            flat_trans = jax.tree.map(
-                lambda x: x.reshape((config["NUM_STEPS"] * config["NUM_ENVS"],) + x.shape[2:]),
-                traj_trans,
+            # trajectory buffer: add as (add_batch_size=NUM_ENVS, 1 (dummy seq), time, ...)
+            # so sampling (sample_sequence_length=1) yields (batch, 1, time, ...) and
+            # ``_learn`` can drop the dummy seq dim via ``x[:, 0]`` (qmix_rnn convention).
+            buf_trans = jax.tree.map(
+                lambda x: jnp.swapaxes(x, 0, 1)[:, None], traj_trans
             )
-            buffer_state = buffer.add(buffer_state, flat_trans)
+            buffer_state = buffer.add(buffer_state, buf_trans)
 
-            # --- QPLEX LEARNING STEP ---
+            # --- QPLEX LEARNING STEP (recurrent, one-step bootstrap like qmix_rnn) ---
             def _learn(train_state, rng_learn):
-                batch = buffer.sample(buffer_state, rng_learn).experience.first
+                batch = buffer.sample(buffer_state, rng_learn).experience
+                # batch leaves: (sample_batch, time, ...) -> drop scatter dim and put
+                # time first (qmix_rnn convention), so time==axis 0.
+                batch = jax.tree.map(lambda x: jnp.swapaxes(x[:, 0], 0, 1), batch)
+                return _learn_parts(train_state, batch)
 
-                next_q_targ = model.apply(train_state.target_params, batch.next_obs, method=model.agent_qs)
-                next_q_targ_masked = jnp.where(batch.next_avail > 0.5, next_q_targ, -1e10)
-                next_max_qs = jnp.max(next_q_targ_masked, axis=-1)
+            def _learn_parts(train_state, batch):
+                timesteps = batch.obs.shape[0]
+                n_batch = batch.obs.shape[1]
+                init_hs = ScannedRNN.initialize_carry(hidden_dim, num_agents, n_batch)
+
+                _obs = agent_major_obs(batch.obs, num_agents)
+                _next_obs = agent_major_obs(batch.next_obs, num_agents)
+                _actions = jnp.moveaxis(batch.actions, 2, 0)
+                _avail = jnp.moveaxis(batch.avail_actions, 2, 0)
+                _next_avail = jnp.moveaxis(batch.next_avail, 2, 0)
+                _dones = jnp.broadcast_to(batch.done[None, :, :], (num_agents, timesteps, n_batch))
+
+                # mixer obs: (time, batch, n_agent, aug_dim) -- agent axis kept inner
+                obs_for_mix = add_agent_id(batch.obs, num_agents)
+                next_obs_for_mix = add_agent_id(batch.next_obs, num_agents)
+
+                # online agent Q over the batch's observations (current params):
+                # used for both the value loss and (optionally) double-Q action selection.
+                def _online_qs(params_):
+                    h, q = jax.vmap(model.agent_net.apply, in_axes=(None, 0, 0, 0))(
+                        params_["agent"], init_hs, _obs, _dones
+                    )
+                    return q
+
+                # (dead pre-grad mixer forward removed)
+                # one-step bootstrap over the sequence (qmix_rnn convention):
+                # target uses reward[t] + gamma*(1-done[t]) * Q_target[t+1].
+                # We compute target Q_tot at t+1 via the target net unrolled over the
+                # same sequence, shifting by one.
+                _, q_next_targ = jax.vmap(model.agent_net.apply, in_axes=(None, 0, 0, 0))(
+                    train_state.target_params["agent"], init_hs, _next_obs, _dones
+                )  # (n_agent, time, batch, n_act)
 
                 if config.get("DOUBLE_Q", True):
-                    next_q_live = model.apply(train_state.params, batch.next_obs, method=model.agent_qs)
-                    next_q_live_masked = jnp.where(batch.next_avail > 0.5, next_q_live, -1e10)
-                    next_actions = jnp.argmax(next_q_live_masked, axis=-1)
-                    next_chosen_qs = jnp.take_along_axis(
-                        next_q_targ, next_actions[..., None], axis=-1
-                    ).squeeze(-1)
-                else:
-                    next_actions = jnp.argmax(next_q_targ_masked, axis=-1)
-                    next_chosen_qs = next_max_qs
-
-                next_actions_oh = jax.nn.one_hot(next_actions, action_dim)
-                target_q_tot, _ = model.apply(
-                    train_state.target_params,
-                    next_chosen_qs,
-                    next_max_qs,
-                    batch.next_state,
-                    batch.next_obs,
-                    next_actions_oh,
-                    method=model.mix,
-                )
-                targets = jax.lax.stop_gradient(
-                    batch.reward + config["GAMMA"] * (1.0 - batch.done.astype(jnp.float32)) * target_q_tot
-                )
-
-                chosen_actions_oh = jax.nn.one_hot(batch.actions, action_dim)
-
-                def _loss_fn(params):
-                    q_vals = model.apply(params, batch.obs, method=model.agent_qs)
-                    chosen_qs = jnp.take_along_axis(q_vals, batch.actions[..., None], axis=-1).squeeze(-1)
-                    masked_q = jnp.where(batch.avail_actions > 0.5, q_vals, -1e10)
-                    max_qs = jnp.max(masked_q, axis=-1)
-
-                    q_tot, attend_reg = model.apply(
-                        params,
-                        chosen_qs,
-                        max_qs,
-                        batch.state,
-                        batch.obs,
-                        chosen_actions_oh,
-                        method=model.mix,
+                    _, q_next_online = jax.vmap(model.agent_net.apply, in_axes=(None, 0, 0, 0))(
+                        train_state.params["agent"], init_hs, _next_obs, _dones
                     )
-                    td_loss = jnp.mean(jnp.square(q_tot - targets))
-                    total_loss = td_loss + attend_reg
-                    return total_loss, (td_loss, attend_reg)
+                    next_act = jnp.argmax(
+                        jnp.where(_next_avail > 0.5, q_next_online, -1e10), axis=-1
+                    )
+                else:
+                    next_act = jnp.argmax(
+                        jnp.where(_next_avail > 0.5, q_next_targ, -1e10), axis=-1
+                    )
+                next_act_oh = jax.nn.one_hot(next_act, action_dim)  # (n_agent, time, batch, act)
+                next_chosen = jnp.take_along_axis(q_next_targ, next_act[..., None], axis=-1).squeeze(-1)
+                next_max = jnp.max(jnp.where(_next_avail > 0.5, q_next_targ, -1e10), axis=-1)
+
+                next_chosen_t = jnp.moveaxis(next_chosen, 0, -1)
+                next_max_t = jnp.moveaxis(next_max, 0, -1)
+                next_act_oh_t = jnp.moveaxis(next_act_oh, 0, -1)
+                q_tot_next, _ = jax.vmap(
+                    model.mixer.apply, in_axes=(None, 0, 0, 0, 0, 0)
+                )(train_state.target_params["mixer"], next_chosen_t, next_max_t,
+                  batch.next_state, next_obs_for_mix, next_act_oh_t)
+
+                # reward/done at step t bootstrap to q at step t+1.
+                # Use dones[:] reset so a done at t zeroes the t->t+1 term.
+                targets = jax.lax.stop_gradient(
+                    batch.reward
+                    + config["GAMMA"] * (1.0 - batch.done) * q_tot_next
+                )
+
+                chosen_oh_mix = jax.nn.one_hot(batch.actions, action_dim)  # (time, batch, n_agent, act)
+
+                def _loss_fn(params_):
+                    q_q = _online_qs(params_)
+                    q_qc = jnp.take_along_axis(q_q, _actions[..., None], axis=-1).squeeze(-1)
+                    q_qm = jnp.max(jnp.where(_avail > 0.5, q_q, -1e10), axis=-1)
+                    qq_t = jnp.moveaxis(q_qc, 0, -1)
+                    qm_t = jnp.moveaxis(q_qm, 0, -1)
+                    q_tot_l, reg_l = jax.vmap(
+                        model.mixer.apply, in_axes=(None, 0, 0, 0, 0, 0)
+                    )(params_["mixer"], qq_t, qm_t, batch.state, obs_for_mix, chosen_oh_mix)
+                    td_loss = jnp.mean(jnp.square(q_tot_l - targets))
+                    reg_l = jnp.mean(reg_l)
+                    return td_loss + reg_l, (td_loss, reg_l)
 
                 (loss, (td_l, reg_l)), grads = jax.value_and_grad(_loss_fn, has_aux=True)(
                     train_state.params
@@ -530,31 +697,55 @@ def make_train(config: dict):
                 "returned_episode": done_ep.sum() / num_agents,
             }
 
-            # Periodic greedy evaluation (epsilon = 0) during training
+            # Periodic greedy evaluation (epsilon = 0) during training, recurrent.
             eval_interval = max(
                 1, int(config.get("TEST_INTERVAL", 0.05) * config["NUM_UPDATES"])
             )
 
             def _run_eval(rng_eval):
-                def greedy_fn(obs, avail):
-                    return _greedy(train_state.params, obs, avail)
+                def _greedy_step(cur_hidden, obs, avail, done):
+                    obs_aug = add_agent_id(obs, num_agents)
+                    # obs/avail: (n_env, n_agent, dim); done: (n_env,)
+                    # agent-major with leading time axis (length 1): (n_agent, 1, n_env, dim)
+                    obs_a = jnp.moveaxis(obs_aug, 1, 0)[:, None, :, :]
+                    done_a = jnp.broadcast_to(
+                        done[None, None, :], (num_agents, 1, obs.shape[0])
+                    )
+                    new_hidden, q_vals = jax.vmap(
+                        model.agent_net.apply, in_axes=(None, 0, 0, 0)
+                    )(train_state.params["agent"], cur_hidden, obs_a, done_a)
+                    q_vals = q_vals[:, 0, :, :]                # (n_agent, n_env, n_act)
+                    q_vals = jnp.moveaxis(q_vals, 0, 1)       # (n_env, n_agent, n_act)
+                    masked = jnp.where(avail > 0.5, q_vals, -1e10)
+                    act = jnp.argmax(masked, axis=-1)
+                    return new_hidden, act
 
-                return greedy_eval_rollout_multiseed(
+                return greedy_eval_rollout_stateful(
                     env=env,
                     agents=env.agents,
                     num_agents=num_agents,
                     rng=rng_eval,
-                    n_test_seeds=int(config.get("TEST_NUM_SEEDS", 5)),
                     n_env=int(config.get("TEST_NUM_ENVS", 128)),
                     n_steps=int(config.get("TEST_NUM_STEPS", 128)),
-                    greedy_fn=greedy_fn,
+                    init_state=ScannedRNN.initialize_carry(
+                        hidden_dim, num_agents, int(config.get("TEST_NUM_ENVS", 128))
+                    ),
+                    greedy_step=_greedy_step,
                     dict_to_agent_array=dict_to_agent_array,
                 )
 
             rng, rng_eval = jax.random.split(rng)
+            # run eval across n_test_seeds, collecting per-seed arrays
+            def _run_eval_multiseed(rng_m):
+                rngs = jax.random.split(rng_m, int(config.get("TEST_NUM_SEEDS", 5)))
+                def _one(_, seed_rng):
+                    return None, _run_eval(seed_rng)
+                _, per_seed = jax.lax.scan(_one, None, rngs)
+                return per_seed
+
             new_test_state = jax.lax.cond(
                 (update_idx + 1) % eval_interval == 0,
-                lambda: _run_eval(rng_eval),
+                lambda: _run_eval_multiseed(rng_eval),
                 lambda: test_state,
             )
             for k in test_template:
@@ -572,6 +763,7 @@ def make_train(config: dict):
                 last_obs,
                 last_state,
                 last_done,
+                last_hidden,
                 rng,
                 new_test_state,
             )
@@ -591,6 +783,7 @@ def make_train(config: dict):
             last_obs,
             last_state,
             last_done,
+            last_hidden,
             rng,
             test_template,
         )
