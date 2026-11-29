@@ -496,7 +496,8 @@ def make_train(config: dict):
             sample_sequence_length=1,
             period=1,
         )
-        buffer_state = buffer.init(dummy_trans)
+        buffer_state = buffer.init(jax.tree.map(
+            lambda x: jnp.zeros((config["NUM_STEPS"], *x.shape), x.dtype), dummy_trans))
 
         rng, rng_reset = jax.random.split(rng)
         reset_rngs = jax.random.split(rng_reset, config["NUM_ENVS"])
@@ -676,15 +677,16 @@ def make_train(config: dict):
                 q_next_t = jnp.moveaxis(q_next, 0, -1)      # (time, batch, n_agent)
                 chosen_oh = jax.nn.one_hot(batch.actions, action_dim)  # (time, batch, n_agent, act)
                 next_act_oh = jnp.moveaxis(
-                    jax.nn.one_hot(next_act, action_dim), 0, -1
+                    jax.nn.one_hot(next_act, action_dim), 0, 2
                 )  # (time, batch, n_agent, act)
 
                 # Target Q_tot at the next state, under the argmax actions. For the
                 # RNN hidden memory to align with bootstrap t->t+1 we mix the target
                 # net's q_next over the *stored* sequence shifted by one.
+                q_max_t = jnp.moveaxis(jnp.max(jnp.where(_avail > 0.5, q_next_target, -1e10), axis=-1), 0, -1)
                 q_tot_next, _ = jax.vmap(
                     mixer.apply, in_axes=(None, 0, 0, 0, 0, 0)
-                )(train_state.target_params["mixer"], q_next_t, q_next_t,
+                )(train_state.target_params["mixer"], q_next_t, q_max_t,
                   batch.state, obs_for_mix, next_act_oh)
 
                 # one-step bootstrap: target[t] = r[t] + gamma*(1-done[t]) * Q_tot[t+1].
@@ -692,7 +694,7 @@ def make_train(config: dict):
                 # so they correctly mask the t -> t+1 bootstrapping (guideline #3).
                 targets = jax.lax.stop_gradient(
                     batch.reward[:-1]
-                    + config["GAMMA"] * (1.0 - batch.done[:-1]) * q_tot_next[1:]
+                    + config["GAMMA"] * (1.0 - batch.done[1:]) * q_tot_next[1:]
                 )
 
                 def _loss_fn(params_):
